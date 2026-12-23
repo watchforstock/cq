@@ -1,0 +1,98 @@
+version: "3"
+
+vars:
+  GOLANGCI_LINT:
+    sh: |
+      gobin=$(go env GOBIN)
+      if [ -z "$gobin" ]; then
+        gobin="$(go env GOPATH | cut -d: -f1)/bin"
+      fi
+      printf "%s/golangci-lint" "$gobin"
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  "frontend:install":
+    dir: web
+    sources:
+      - package.json
+      - package-lock.json
+    generates:
+      - node_modules/.package-lock.json
+    cmds:
+      - npm ci
+
+  "frontend:build":
+    deps:
+      - frontend:install
+    dir: web
+    cmds:
+      - npm run build
+
+  "frontend:dev":
+    deps:
+      - frontend:install
+    dir: web
+    cmds:
+      - npm run dev
+
+  "docs:build":
+    desc: Build the Hugo user documentation
+    cmds:
+      - hugo --source docs
+
+  "docs:serve":
+    desc: Preview the Hugo user documentation locally
+    cmds:
+      - hugo server --source docs
+
+  build:
+    desc: Build the frontend and the CQ executable
+    deps:
+      - frontend:build
+    cmds:
+      - mkdir -p bin
+      - go build -o bin/cq ./cmd/cq
+
+  run:
+    desc: Build the frontend and run CQ
+    deps:
+      - frontend:build
+    cmds:
+      - go run ./cmd/cq
+
+  import:
+    desc: Import JSON graph data (pass FILE=path/to/graph.json)
+    requires:
+      vars:
+        - FILE
+    cmds:
+      - go run ./cmd/cq import "{{.FILE}}"
+
+  test:
+    desc: Build the frontend and run Go tests
+    deps:
+      - frontend:build
+    cmds:
+      - go test ./...
+
+  test:large:
+    desc: Run tests including the opt-in large graph workloads
+    deps:
+      - frontend:build
+    cmds:
+      - go test -tags=large ./...
+
+  lint:
+    desc: Type-check the frontend and lint Go code
+    deps:
+      - frontend:build
+    cmds:
+      - "{{.GOLANGCI_LINT}} run --config .golangci.yml ./..."
+
+  lint:install:
+    desc: Install the pinned golangci-lint version
+    cmds:
+      - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0

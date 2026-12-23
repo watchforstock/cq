@@ -1,0 +1,665 @@
+openapi: 3.1.0
+info:
+  title: CQ Graph Store API
+  version: 0.1.0
+  description: HTTP API for storing, querying, and inspecting a CQ graph.
+servers:
+  - url: http://localhost:8080
+    description: Default local CQ server; configurable with CQ_ADDR
+tags:
+  - name: Health
+  - name: Nodes
+  - name: Edges
+  - name: Ontology
+  - name: Queries
+  - name: Observability
+  - name: Discovery
+security:
+  - BearerAuth: []
+paths:
+  /health:
+    get:
+      security: []
+      tags: [Health]
+      operationId: getHealth
+      summary: Check server health
+      responses:
+        "200":
+          description: The server is available.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+
+  /v1/nodes:
+    get:
+      tags: [Nodes]
+      operationId: listNodes
+      summary: List a page of nodes
+      description: Returns nodes in ID order, with a bounded page size.
+      parameters:
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/AfterCursor"
+      responses:
+        "200":
+          description: Stored nodes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NodePage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Nodes]
+      operationId: createNode
+      summary: Create or replace a node
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Node"
+            example:
+              id: alice
+              type: Person
+              properties:
+                name: Alice
+      responses:
+        "201":
+          description: The node was stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Node"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/nodes/{id}:
+    get:
+      tags: [Nodes]
+      operationId: getNode
+      summary: Get a node by ID
+      parameters:
+        - $ref: "#/components/parameters/EntityId"
+      responses:
+        "200":
+          description: The requested node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Node"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/edges:
+    get:
+      tags: [Edges]
+      operationId: listEdges
+      summary: List a page of edges
+      description: >
+        Returns edges visible to the bearer token in ID order, with a bounded
+        page size. Visibility expressions use the token's configured labels.
+      parameters:
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/AfterCursor"
+      responses:
+        "200":
+          description: Stored edges.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EdgePage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Edges]
+      operationId: createEdge
+      summary: Create or replace an edge
+      description: >
+        A missing endpoint whose ID has the form type:subtype:value is created
+        as a property-less node with the label type:subtype. Other missing
+        endpoints are rejected. If id is omitted, CQ derives it from the source
+        ID, edge type, and target ID.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Edge"
+            example:
+              id: owns-1
+              from: Person:Individual:alice
+              to: Vehicle:Car:car-1
+              type: OWNS
+              properties:
+                price: 150
+                status: active
+              security: public&employee
+      responses:
+        "201":
+          description: The edge was stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Edge"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/edges/batch:
+    post:
+      tags: [Edges]
+      operationId: createEdgesBatch
+      summary: Create or replace multiple edges
+      description: All referenced source and target nodes must already exist.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [edges]
+              properties:
+                edges:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/Edge"
+            example:
+              edges:
+                - id: owns-1
+                  from: Person:Individual:alice
+                  to: Vehicle:Car:car-1
+                  type: OWNS
+                  properties:
+                    price: 150
+      responses:
+        "201":
+          description: The batch was stored.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [created]
+                properties:
+                  created:
+                    type: integer
+                    description: Number of submitted edges accepted in the batch.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/edges/{id}:
+    get:
+      tags: [Edges]
+      operationId: getEdge
+      summary: Get an edge by ID
+      description: Returns the edge only when it is visible to the bearer token.
+      parameters:
+        - $ref: "#/components/parameters/EntityId"
+      responses:
+        "200":
+          description: The requested edge.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Edge"
+        "404":
+          description: The edge does not exist or is not visible to this token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/ontology:
+    get:
+      tags: [Ontology]
+      operationId: getOntology
+      summary: List node ontology and observed edge schema
+      description: >
+        Returns ontology types for nodes and relationship types and properties
+        observed in stored edges. The graph explorer uses this data for
+        autocomplete.
+      responses:
+        "200":
+          description: Node ontology and edge schema.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OntologyResponse"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Ontology]
+      operationId: createOntologyType
+      summary: Create or replace an ontology type
+      description: Parent types must already exist.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OntologyType"
+            example:
+              name: Vehicle
+              properties: [make, model]
+      responses:
+        "201":
+          description: The ontology type was stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OntologyType"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/query:
+    post:
+      tags: [Queries]
+      operationId: queryGraph
+      summary: Execute a Cypher query or return its explain plan
+      description: >
+        Provide cypher or query in the JSON body. Alternatively, provide q as
+        a query parameter and send a valid JSON body. Authorization labels are
+        assigned by the bearer token configured by the server; client-provided
+        labels are ignored. Set explain in the body or explain=true in the
+        query string to return the plan without executing the query. Queries
+        support directed, reverse-arrow, and undirected relationship patterns;
+        AND, OR, and NOT with parenthesized predicate grouping; comparisons
+        between properties; IN, IS NULL, IS NOT NULL, CONTAINS, STARTS WITH,
+        ENDS WITH, toLower, toUpper, size, ORDER BY, SKIP, and LIMIT. Partial
+        string matching is case-sensitive and treats the literal as text, not
+        as a wildcard.
+        Timed edges may use integer Unix-millisecond start_time and end_time
+        properties; complete UTC-day communication counts can use
+        security-partitioned summaries.
+        Execution is canceled when the client disconnects and has a 30-second
+        server deadline. Results and aggregation groups are capped at 10,000.
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Cypher query used when cypher and query are empty.
+          schema:
+            type: string
+        - name: explain
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QueryRequest"
+            examples:
+              execute:
+                value:
+                  cypher: MATCH (p:Person) RETURN p
+              explain:
+                value:
+                  cypher: MATCH (p:Person) WHERE p.age >= 18 RETURN p
+                  explain: true
+      responses:
+        "200":
+          description: A query result, or an explain plan when explain is enabled.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/QueryResult"
+                  - $ref: "#/components/schemas/ExplainPlan"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+
+  /metrics:
+    get:
+      tags: [Observability]
+      operationId: getMetrics
+      summary: Get Prometheus metrics
+      responses:
+        "200":
+          description: Prometheus text exposition format.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api:
+    get:
+      security: []
+      tags: [Discovery]
+      operationId: getApiDiscovery
+      summary: Get endpoint discovery information
+      responses:
+        "200":
+          description: API name, version, and endpoint paths.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, version, endpoints]
+                properties:
+                  name:
+                    type: string
+                  version:
+                    type: string
+                  endpoints:
+                    type: array
+                    items:
+                      type: string
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque token configured in CQ_API_TOKENS
+  parameters:
+    EntityId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    PageLimit:
+      name: limit
+      in: query
+      required: false
+      description: Page size. Defaults to 100; the maximum is 1,000.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 100
+    AfterCursor:
+      name: after
+      in: query
+      required: false
+      description: Exclusive ID cursor returned as next_cursor by the previous page.
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: The request body or operation is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: The requested entity was not found.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    MethodNotAllowed:
+      description: The HTTP method is not supported by this endpoint.
+    Unauthorized:
+      description: A configured bearer token is required.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            const: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RequestTimeout:
+      description: Query execution exceeded its deadline or was canceled.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    Node:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+          description: >
+            Canonical IDs use type:subtype:value. The first two components
+            define the node's composite Cypher label.
+        type:
+          type: string
+          description: >
+            The node label; inferred from a canonical ID when present. For a
+            canonical ID, an explicitly supplied type must match the first ID
+            component or the composite label.
+        labels:
+          type: array
+          items:
+            type: string
+        properties:
+          type: object
+          additionalProperties: true
+
+    Edge:
+      type: object
+      required: [from, to]
+      properties:
+        id:
+          type: string
+          description: Optional on creation; CQ derives an ID when omitted.
+        from:
+          type: string
+        to:
+          type: string
+        type:
+          type: string
+        properties:
+          type: object
+          additionalProperties: true
+        security:
+          type: string
+          description: Accumulo-style visibility expression.
+
+    NodePage:
+      type: object
+      required: [nodes]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Node"
+        next_cursor:
+          type: string
+
+    EdgePage:
+      type: object
+      required: [edges]
+      properties:
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/Edge"
+        next_cursor:
+          type: string
+
+    OntologyType:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        parents:
+          type: array
+          items:
+            type: string
+        properties:
+          type: array
+          items:
+            type: string
+
+    EdgeType:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        properties:
+          type: array
+          description: Properties observed on stored edges of this type.
+          items:
+            type: string
+
+    OntologyResponse:
+      type: object
+      required: [types, edgeTypes, edgeProperties]
+      properties:
+        types:
+          type: array
+          items:
+            $ref: "#/components/schemas/OntologyType"
+        edgeTypes:
+          type: array
+          items:
+            $ref: "#/components/schemas/EdgeType"
+        edgeProperties:
+          type: array
+          description: Distinct observed edge properties across all edge types.
+          items:
+            type: string
+
+    QueryRequest:
+      type: object
+      properties:
+        cypher:
+          type: string
+          description: Preferred query field.
+        query:
+          type: string
+          description: Alias for cypher.
+        explain:
+          type: boolean
+          default: false
+
+    QueryResult:
+      type: object
+      required: [nodes, edges, rows, plan]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Node"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/Edge"
+        rows:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        plan:
+          type: string
+
+    ExplainPlan:
+      type: object
+      required:
+        - strategy
+        - access_path
+        - anchor
+        - estimated_candidates
+        - start_estimated_candidates
+        - node_estimates
+        - filters
+        - reason
+      properties:
+        strategy:
+          type: string
+        access_path:
+          type: string
+        anchor:
+          type: string
+          description: Alias of the selected node or relationship anchor.
+        estimated_candidates:
+          type: integer
+          format: int64
+          minimum: 0
+        start_estimated_candidates:
+          type: integer
+          format: int64
+          minimum: 0
+        end_estimated_candidates:
+          type: integer
+          format: int64
+          minimum: 0
+        node_estimates:
+          type: array
+          items:
+            $ref: "#/components/schemas/NodeEstimate"
+        filters:
+          type:
+            - array
+            - "null"
+          items:
+            type: string
+        reason:
+          type: string
+
+    NodeEstimate:
+      type: object
+      required: [alias, estimated_candidates]
+      properties:
+        alias:
+          type: string
+        estimated_candidates:
+          type: integer
+          format: int64
+          minimum: 0

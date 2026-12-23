@@ -1,0 +1,19 @@
+{{ define "main" }}
+  <article>
+    <header class="page-header">
+      <p class="eyebrow">CQ USER GUIDE</p>
+      <h1>{{ .Title }}</h1>
+      {{ with .Description }}<p class="lede">{{ . }}</p>{{ end }}
+    </header>
+    <div class="prose">
+      {{ .Content }}
+    </div>
+    {{ if .Sections }}
+      <ul class="page-list">
+        {{ range .Sections.ByWeight }}
+          <li><a href="{{ .RelPermalink }}">{{ .LinkTitle }}</a></li>
+        {{ end }}
+      </ul>
+    {{ end }}
+  </article>
+{{ end }}

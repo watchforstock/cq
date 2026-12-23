@@ -1,0 +1,27 @@
+baseURL = "https://example.org/"
+locale = "en"
+title = "CQ Graph Store"
+disableKinds = ["taxonomy", "term"]
+
+[menus]
+  [[menus.main]]
+    name = "Get started"
+    pageRef = "/getting-started"
+    weight = 10
+  [[menus.main]]
+    name = "Load data"
+    pageRef = "/data"
+    weight = 20
+  [[menus.main]]
+    name = "Query syntax"
+    pageRef = "/queries"
+    weight = 30
+  [[menus.main]]
+    name = "HTTP API"
+    pageRef = "/api"
+    weight = 40
+
+[markup]
+  [markup.highlight]
+    noClasses = true
+    style = "github"
