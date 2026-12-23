@@ -51,6 +51,8 @@ go run ./cmd/cq --data-dir ./my-graph import graph.json
 go run ./cmd/cq import --data-dir ./my-graph graph.json
 ```
 
+The import command reports the number of imported records and the time taken.
+
 Use `go run ./cmd/cq import --help` to see the import command's arguments.
 
 The file is a JSON object with optional `ontology`, `nodes`, and `edges` arrays:

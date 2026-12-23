@@ -27,6 +27,8 @@ export CQ_DATA_DIR=./my-graph
 go run ./cmd/cq --data-dir ./my-graph
 ```
 
+At startup, CQ reports whether it is rebuilding the Bleve query index. Once the listener is open, it prints the address where it is ready to receive requests.
+
 Keep tokens private. Do not put real tokens into source control, shell scripts shared with others, or example files.
 
 ## Open the graph explorer

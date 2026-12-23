@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -530,6 +532,97 @@ func TestDataIsReadFromPebbleAfterReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Rows, 1)
 	assert.Equal(t, "disk-node", result.Nodes[0].ID)
+}
+
+func TestCleanBleveIndexIsNotRebuiltOnStartup(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := NewStore(dataDir)
+	require.NoError(t, err)
+	require.NoError(t, store.AddNodes([]Node{
+		{ID: "person", Type: "Person", Properties: map[string]interface{}{"name": "Ada"}},
+		{ID: "car", Type: "Car", Properties: map[string]interface{}{"make": "Example"}},
+	}))
+	require.NoError(t, store.AddEdge(Edge{ID: "owns", From: "person", To: "car", Type: "OWNS"}))
+	require.NoError(t, store.Close())
+
+	reopened, err := NewStore(dataDir)
+	require.NoError(t, err)
+	cleanupStore(t, reopened)
+
+	families, err := reopened.metrics.registry.Gather()
+	require.NoError(t, err)
+	var indexOperations float64
+	for _, family := range families {
+		if family.GetName() == "cq_index_operations_total" {
+			indexOperations = family.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	assert.Zero(t, indexOperations)
+
+	result, err := reopened.Query(
+		"MATCH (p:Person)-[r:OWNS]->(c:Car) WHERE p.name = 'Ada' RETURN p,r,c",
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, result.Rows, 1)
+}
+
+func TestMissingBleveIndexIsRebuiltOnStartup(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := NewStore(dataDir)
+	require.NoError(t, err)
+	require.NoError(t, store.AddNode(Node{ID: "person", Type: "Person"}))
+	require.NoError(t, store.Close())
+	require.NoError(t, os.RemoveAll(filepath.Join(dataDir, "bleve")))
+
+	reopened, err := NewStore(dataDir)
+	require.NoError(t, err)
+	cleanupStore(t, reopened)
+	result, err := reopened.Query("MATCH (p:Person) RETURN p", nil)
+	require.NoError(t, err)
+	require.Len(t, result.Rows, 1)
+	dirty, err := readIndexDirty(reopened.db)
+	require.NoError(t, err)
+	assert.False(t, dirty)
+}
+
+func TestEdgeSchemaCountersPersistAndRebuildFromEdges(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := NewStore(dataDir)
+	require.NoError(t, err)
+	require.NoError(t, store.AddNodes([]Node{{ID: "from"}, {ID: "to"}}))
+	require.NoError(t, store.AddEdges([]Edge{
+		{ID: "edge-1", From: "from", To: "to", Type: "OWNS", Properties: map[string]interface{}{"status": "active", "price": 10}},
+		{ID: "edge-2", From: "from", To: "to", Type: "OWNS", Properties: map[string]interface{}{"status": "pending"}},
+	}))
+
+	require.NoError(t, store.AddEdge(Edge{
+		ID: "edge-1", From: "from", To: "to", Type: "LINK", Properties: map[string]interface{}{"score": 5},
+	}))
+	assert.Equal(t, 1, store.edgeTypeCounts["OWNS"])
+	assert.Equal(t, 1, store.edgeTypeCounts["LINK"])
+	assert.Equal(t, 1, store.edgePropertyCounts["OWNS"]["status"])
+	assert.NotContains(t, store.edgePropertyCounts["OWNS"], "price")
+	assert.Equal(t, 1, store.edgePropertyCounts["LINK"]["score"])
+
+	require.NoError(t, store.db.Delete([]byte(edgeSchemaVersionKey), pebble.Sync))
+	require.NoError(t, store.db.Delete([]byte(edgeSchemaStateKey), pebble.Sync))
+	require.NoError(t, store.Close())
+
+	reopened, err := NewStore(dataDir)
+	require.NoError(t, err)
+	assert.Equal(t, 1, reopened.edgeTypeCounts["OWNS"])
+	assert.Equal(t, 1, reopened.edgeTypeCounts["LINK"])
+	assert.Equal(t, 1, reopened.edgePropertyCounts["OWNS"]["status"])
+	assert.NotContains(t, reopened.edgePropertyCounts["OWNS"], "price")
+	assert.Equal(t, 1, reopened.edgePropertyCounts["LINK"]["score"])
+	require.NoError(t, reopened.Close())
+
+	reopened, err = NewStore(dataDir)
+	require.NoError(t, err)
+	cleanupStore(t, reopened)
+	assert.Equal(t, 1, reopened.edgeTypeCounts["OWNS"])
+	assert.Equal(t, 1, reopened.edgeTypeCounts["LINK"])
 }
 
 func TestDirtyQueryIndexIsRebuiltFromPebbleOnReopen(t *testing.T) {

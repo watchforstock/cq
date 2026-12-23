@@ -32,6 +32,9 @@ func TestImportJSONFileLoadsOntologyNodesAndEdges(t *testing.T) {
 	summary, err := store.ImportJSONFile(importPath)
 	require.NoError(t, err)
 	assert.Equal(t, ImportSummary{OntologyTypes: 2, Nodes: 2, Edges: 1}, summary)
+	dirty, err := readIndexDirty(store.db)
+	require.NoError(t, err)
+	assert.False(t, dirty)
 
 	result, err := store.Query("MATCH (p:Person)-[r:OWNS]->(v:Vehicle) RETURN p,r,v", nil)
 	require.NoError(t, err)

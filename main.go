@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -62,18 +63,20 @@ func runImportCommand(dataDir, path string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	started := time.Now()
 	summary, importErr := store.ImportJSONFile(path)
+	elapsed := time.Since(started)
 	closeErr := store.Close()
 	if importErr != nil {
-		_, progressErr := fmt.Fprintf(stderr, "Import progress: %d ontology types, %d nodes, %d edges\n",
-			summary.OntologyTypes, summary.Nodes, summary.Edges)
+		_, progressErr := fmt.Fprintf(stderr, "Import progress: %d ontology types, %d nodes, %d edges in %s\n",
+			summary.OntologyTypes, summary.Nodes, summary.Edges, elapsed)
 		return errors.Join(importErr, closeErr, progressErr)
 	}
 	if closeErr != nil {
 		return closeErr
 	}
-	_, writeErr := fmt.Fprintf(stdout, "Imported %d ontology types, %d nodes, %d edges\n",
-		summary.OntologyTypes, summary.Nodes, summary.Edges)
+	_, writeErr := fmt.Fprintf(stdout, "Imported %d ontology types, %d nodes, %d edges in %s\n",
+		summary.OntologyTypes, summary.Nodes, summary.Edges, elapsed)
 	return writeErr
 }
 

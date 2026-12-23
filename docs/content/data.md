@@ -57,6 +57,7 @@ go run ./cmd/cq import --data-dir ./my-graph graph.json
 ```
 
 Run `go run ./cmd/cq --help` or `go run ./cmd/cq import --help` for generated command help.
+The import command reports record counts and elapsed import time.
 
 The importer reads the JSON file in passes and writes nodes and edges in batches rather than loading the full graph into memory. Ontology parents must appear before their child types in the `ontology` array. Nodes are imported before edges, regardless of the order of those sections in the JSON document.
 

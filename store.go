@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,6 +23,15 @@ const edgeCountKey = "meta:edge-count"
 const indexDirtyKey = "meta:index-dirty"
 const bleveMappingVersionKey = "meta:bleve-mapping-v1"
 const bleveMappingVersion = "2"
+const edgeSchemaVersionKey = "meta:edge-schema-version"
+const edgeSchemaVersion = "1"
+const edgeSchemaStateKey = "meta:edge-schema-state"
+const indexRebuildBatchSize = 500
+
+type edgeSchemaState struct {
+	TypeCounts     map[string]int            `json:"type_counts"`
+	PropertyCounts map[string]map[string]int `json:"property_counts"`
+}
 
 type Store struct {
 	mu                 sync.RWMutex
@@ -57,12 +67,37 @@ func NewStore(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	rebuildIndex := indexDirty || !mappingCurrent
+	_, statErr := os.Stat(indexPath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		_ = db.Close()
+		return nil, fmt.Errorf("check Bleve index path: %w", statErr)
+	}
+	rebuildIndex := indexDirty || !mappingCurrent || errors.Is(statErr, os.ErrNotExist)
+	rebuildReasons := make([]string, 0, 3)
+	if indexDirty {
+		rebuildReasons = append(rebuildReasons, "dirty marker is set")
+	}
+	if !mappingCurrent {
+		rebuildReasons = append(rebuildReasons, "Bleve mapping version is outdated or missing")
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
+		rebuildReasons = append(rebuildReasons, "Bleve index is missing")
+	}
 	if rebuildIndex {
+		log.Printf("Rebuilding Bleve query index from Pebble: %s", strings.Join(rebuildReasons, "; "))
+		if !indexDirty {
+			if err := db.Set([]byte(indexDirtyKey), []byte{1}, pebble.Sync); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("mark query index dirty before rebuild: %w", err)
+			}
+			indexDirty = true
+		}
 		if err := os.RemoveAll(indexPath); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("remove Bleve index before rebuild: %w", err)
 		}
+	} else {
+		log.Printf("Bleve query index is current; rebuild skipped")
 	}
 	var index bleve.Index
 	if rebuildIndex {
@@ -94,7 +129,7 @@ func NewStore(dataDir string) (*Store, error) {
 		metrics:            newStoreMetrics(),
 		indexDirty:         indexDirty,
 	}
-	if err := store.load(); err != nil {
+	if err := store.load(rebuildIndex); err != nil {
 		_ = index.Close()
 		_ = db.Close()
 		return nil, err
@@ -184,56 +219,191 @@ func (s *Store) Close() error {
 	return dbErr
 }
 
-func (s *Store) load() error {
-	iter, err := s.db.NewIter(&pebble.IterOptions{})
+func (s *Store) load(rebuildIndex bool) error {
+	schemaCurrent, err := s.loadEdgeSchema()
 	if err != nil {
 		return err
 	}
-	loadData := func() (resultErr error) {
+	var indexBatch *bleve.Batch
+	pendingIndexDocuments := 0
+	if rebuildIndex {
+		indexBatch = s.index.NewBatch()
+	}
+	flushIndexBatch := func() error {
+		if pendingIndexDocuments == 0 {
+			return nil
+		}
+		started := time.Now()
+		if err := s.index.Batch(indexBatch); err != nil {
+			s.metrics.indexErrors.Inc()
+			return fmt.Errorf("rebuild Bleve index batch: %w", err)
+		}
+		s.metrics.indexOperations.Add(float64(pendingIndexDocuments))
+		s.metrics.indexDuration.Observe(time.Since(started).Seconds())
+		indexBatch = s.index.NewBatch()
+		pendingIndexDocuments = 0
+		return nil
+	}
+	indexDocument := func(id string, document map[string]interface{}) error {
+		if !rebuildIndex {
+			return nil
+		}
+		if err := indexBatch.Index(id, document); err != nil {
+			s.metrics.indexErrors.Inc()
+			return err
+		}
+		pendingIndexDocuments++
+		if pendingIndexDocuments >= indexRebuildBatchSize {
+			return flushIndexBatch()
+		}
+		return nil
+	}
+	loadPrefix := func(prefix string, consume func([]byte) error) (resultErr error) {
+		lowerBound := []byte(prefix)
+		iter, err := s.db.NewIter(&pebble.IterOptions{
+			LowerBound: lowerBound,
+			UpperBound: prefixUpperBound(lowerBound),
+		})
+		if err != nil {
+			return err
+		}
 		defer func() {
 			if closeErr := iter.Close(); resultErr == nil {
 				resultErr = closeErr
 			}
 		}()
 		for iter.First(); iter.Valid(); iter.Next() {
-			key := string(iter.Key())
-			value := append([]byte(nil), iter.Value()...)
-			switch {
-			case strings.HasPrefix(key, "node:"):
-				var node Node
-				if err := json.Unmarshal(value, &node); err != nil {
-					return err
-				}
-				normalizeNodeIdentity(&node)
-				if err := s.indexNode(&node); err != nil {
-					return err
-				}
-			case strings.HasPrefix(key, "edge:"):
-				var edge Edge
-				if err := json.Unmarshal(value, &edge); err != nil {
-					return err
-				}
-				s.updateEdgeSchema(edge, 1)
-				if err := s.indexEdge(&edge); err != nil {
-					return err
-				}
-			case strings.HasPrefix(key, "ontology:"):
-				var ontology OntologyType
-				if err := json.Unmarshal(value, &ontology); err != nil {
-					return err
-				}
-				s.ontology[ontology.Name] = &ontology
+			if err := consume(iter.Value()); err != nil {
+				return err
 			}
 		}
 		return iter.Error()
 	}
-	if err := loadData(); err != nil {
+
+	if rebuildIndex {
+		if err := loadPrefix("node:", func(value []byte) error {
+			var node Node
+			if err := json.Unmarshal(value, &node); err != nil {
+				return fmt.Errorf("decode node for Bleve rebuild: %w", err)
+			}
+			normalizeNodeIdentity(&node)
+			return indexDocument("node:"+node.ID, nodeIndexDocument(&node))
+		}); err != nil {
+			return err
+		}
+	}
+	if rebuildIndex || !schemaCurrent {
+		if err := loadPrefix("edge:", func(value []byte) error {
+			var edge Edge
+			if err := json.Unmarshal(value, &edge); err != nil {
+				return fmt.Errorf("decode edge during startup: %w", err)
+			}
+			if !schemaCurrent {
+				s.updateEdgeSchema(edge, 1)
+			}
+			return indexDocument("edge:"+edge.ID, edgeIndexDocument(&edge))
+		}); err != nil {
+			return err
+		}
+	}
+	if !schemaCurrent {
+		if err := s.saveEdgeSchema(); err != nil {
+			return fmt.Errorf("persist rebuilt edge schema: %w", err)
+		}
+	}
+	if err := loadPrefix("ontology:", func(value []byte) error {
+		var ontology OntologyType
+		if err := json.Unmarshal(value, &ontology); err != nil {
+			return fmt.Errorf("decode ontology type during startup: %w", err)
+		}
+		s.ontology[ontology.Name] = &ontology
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := flushIndexBatch(); err != nil {
 		return err
 	}
 	if err := s.ensureEdgeIndexes(); err != nil {
 		return err
 	}
 	return s.ensureTemporalIndexes()
+}
+
+func (s *Store) loadEdgeSchema() (bool, error) {
+	version, versionCloser, err := s.db.Get([]byte(edgeSchemaVersionKey))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read edge schema version: %w", err)
+	}
+	versionValue := string(version)
+	if err := versionCloser.Close(); err != nil {
+		return false, fmt.Errorf("close edge schema version: %w", err)
+	}
+	if versionValue != edgeSchemaVersion {
+		return false, nil
+	}
+
+	value, closer, err := s.db.Get([]byte(edgeSchemaStateKey))
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, fmt.Errorf("edge schema version %q has no stored state", edgeSchemaVersion)
+		}
+		return false, fmt.Errorf("read edge schema state: %w", err)
+	}
+	data := append([]byte(nil), value...)
+	if err := closer.Close(); err != nil {
+		return false, fmt.Errorf("close edge schema state: %w", err)
+	}
+	var state edgeSchemaState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return false, fmt.Errorf("decode edge schema state: %w", err)
+	}
+	if state.TypeCounts == nil {
+		state.TypeCounts = map[string]int{}
+	}
+	if state.PropertyCounts == nil {
+		state.PropertyCounts = map[string]map[string]int{}
+	}
+	for edgeType, count := range state.TypeCounts {
+		if count < 1 {
+			return false, fmt.Errorf("edge schema type %q has invalid count %d", edgeType, count)
+		}
+	}
+	for edgeType, properties := range state.PropertyCounts {
+		for property, count := range properties {
+			if count < 1 {
+				return false, fmt.Errorf("edge schema property %q for type %q has invalid count %d", property, edgeType, count)
+			}
+		}
+	}
+	s.edgeTypeCounts = state.TypeCounts
+	s.edgePropertyCounts = state.PropertyCounts
+	return true, nil
+}
+
+func setEdgeSchema(batch *pebble.Batch, typeCounts map[string]int, propertyCounts map[string]map[string]int) error {
+	data, err := json.Marshal(edgeSchemaState{TypeCounts: typeCounts, PropertyCounts: propertyCounts})
+	if err != nil {
+		return fmt.Errorf("encode edge schema state: %w", err)
+	}
+	if err := batch.Set([]byte(edgeSchemaStateKey), data, nil); err != nil {
+		return err
+	}
+	return batch.Set([]byte(edgeSchemaVersionKey), []byte(edgeSchemaVersion), nil)
+}
+
+func (s *Store) saveEdgeSchema() (resultErr error) {
+	batch := s.db.NewBatch()
+	defer func() {
+		resultErr = errors.Join(resultErr, batch.Close())
+	}()
+	if err := setEdgeSchema(batch, s.edgeTypeCounts, s.edgePropertyCounts); err != nil {
+		return err
+	}
+	return batch.Commit(pebble.Sync)
 }
 
 func (s *Store) ensureEdgeIndexes() (resultErr error) {
@@ -306,19 +476,6 @@ func (s *Store) loadEdgeCount() error {
 	return nil
 }
 
-func (s *Store) indexNode(node *Node) error {
-	started := time.Now()
-	defer func() {
-		s.metrics.indexDuration.Observe(time.Since(started).Seconds())
-	}()
-	s.metrics.indexOperations.Inc()
-	if err := s.index.Index("node:"+node.ID, nodeIndexDocument(node)); err != nil {
-		s.metrics.indexErrors.Inc()
-		return err
-	}
-	return nil
-}
-
 func nodeIndexDocument(node *Node) map[string]interface{} {
 	documentType := node.Type
 	baseType, label, canonical := canonicalNodeIdentity(node.ID)
@@ -348,19 +505,6 @@ func nodeIndexDocument(node *Node) map[string]interface{} {
 	return document
 }
 
-func (s *Store) indexEdge(edge *Edge) error {
-	started := time.Now()
-	defer func() {
-		s.metrics.indexDuration.Observe(time.Since(started).Seconds())
-	}()
-	s.metrics.indexOperations.Inc()
-	if err := s.index.Index("edge:"+edge.ID, edgeIndexDocument(edge)); err != nil {
-		s.metrics.indexErrors.Inc()
-		return err
-	}
-	return nil
-}
-
 func edgeIndexDocument(edge *Edge) map[string]interface{} {
 	document := map[string]interface{}{"id": edge.ID, "type": edge.Type, "kind.edge": true}
 	exactStringProperties := map[string]interface{}{}
@@ -380,18 +524,22 @@ func edgeIndexDocument(edge *Edge) map[string]interface{} {
 }
 
 func (s *Store) updateEdgeSchema(edge Edge, change int) {
-	properties, exists := s.edgePropertyCounts[edge.Type]
+	updateEdgeSchemaCounts(s.edgeTypeCounts, s.edgePropertyCounts, edge, change)
+}
+
+func updateEdgeSchemaCounts(typeCounts map[string]int, propertyCountsByType map[string]map[string]int, edge Edge, change int) {
+	properties, exists := propertyCountsByType[edge.Type]
 	if !exists {
 		if change < 0 {
 			return
 		}
 		properties = map[string]int{}
-		s.edgePropertyCounts[edge.Type] = properties
+		propertyCountsByType[edge.Type] = properties
 	}
 	if edge.Type != "" {
-		s.edgeTypeCounts[edge.Type] += change
-		if s.edgeTypeCounts[edge.Type] <= 0 {
-			delete(s.edgeTypeCounts, edge.Type)
+		typeCounts[edge.Type] += change
+		if typeCounts[edge.Type] <= 0 {
+			delete(typeCounts, edge.Type)
 		}
 	}
 	for property := range edge.Properties {
@@ -400,9 +548,25 @@ func (s *Store) updateEdgeSchema(edge Edge, change int) {
 			delete(properties, property)
 		}
 	}
-	if len(properties) == 0 && s.edgeTypeCounts[edge.Type] == 0 {
-		delete(s.edgePropertyCounts, edge.Type)
+	if len(properties) == 0 && typeCounts[edge.Type] == 0 {
+		delete(propertyCountsByType, edge.Type)
 	}
+}
+
+func cloneEdgeSchemaCounts(typeCounts map[string]int, propertyCountsByType map[string]map[string]int) (map[string]int, map[string]map[string]int) {
+	typeCountsCopy := make(map[string]int, len(typeCounts))
+	for edgeType, count := range typeCounts {
+		typeCountsCopy[edgeType] = count
+	}
+	propertyCountsCopy := make(map[string]map[string]int, len(propertyCountsByType))
+	for edgeType, properties := range propertyCountsByType {
+		propertyCopy := make(map[string]int, len(properties))
+		for property, count := range properties {
+			propertyCopy[property] = count
+		}
+		propertyCountsCopy[edgeType] = propertyCopy
+	}
+	return typeCountsCopy, propertyCountsCopy
 }
 
 func (s *Store) AddNode(node Node) error {
@@ -791,6 +955,16 @@ func (s *Store) AddEdges(edges []Edge) (resultErr error) {
 	if err := s.applyTemporalChanges(batch, temporalChanges); err != nil {
 		return err
 	}
+	nextEdgeTypeCounts, nextEdgePropertyCounts := cloneEdgeSchemaCounts(s.edgeTypeCounts, s.edgePropertyCounts)
+	for _, edge := range replacedEdges {
+		updateEdgeSchemaCounts(nextEdgeTypeCounts, nextEdgePropertyCounts, edge, -1)
+	}
+	for _, edge := range normalized {
+		updateEdgeSchemaCounts(nextEdgeTypeCounts, nextEdgePropertyCounts, edge, 1)
+	}
+	if err := setEdgeSchema(batch, nextEdgeTypeCounts, nextEdgePropertyCounts); err != nil {
+		return err
+	}
 	newCount := s.edgeCount + newEdges
 	if err := batch.Set([]byte(edgeCountKey), []byte(strconv.FormatUint(newCount, 10)), nil); err != nil {
 		return err
@@ -802,12 +976,8 @@ func (s *Store) AddEdges(edges []Edge) (resultErr error) {
 		return err
 	}
 	s.edgeCount = newCount
-	for _, edge := range replacedEdges {
-		s.updateEdgeSchema(edge, -1)
-	}
-	for _, edge := range normalized {
-		s.updateEdgeSchema(edge, 1)
-	}
+	s.edgeTypeCounts = nextEdgeTypeCounts
+	s.edgePropertyCounts = nextEdgePropertyCounts
 	s.metrics.indexOperations.Add(float64(len(normalized) + len(implicitNodes)))
 	started := time.Now()
 	defer func() {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -320,5 +322,14 @@ func Run(addr string, store *Store) error {
 	if err != nil {
 		return err
 	}
-	return http.ListenAndServe(addr, NewAPIWithTokens(store, tokens).Handler())
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", addr, err)
+	}
+	return serveHTTP(listener, NewAPIWithTokens(store, tokens).Handler())
+}
+
+func serveHTTP(listener net.Listener, handler http.Handler) error {
+	log.Printf("CQ is started and ready to receive requests at %s", listener.Addr())
+	return http.Serve(listener, handler)
 }
